@@ -1,0 +1,2210 @@
+import logging
+import sqlite3
+import secrets
+import string
+import os
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    CallbackQueryHandler, ContextTypes, filters
+)
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# Токен бота и настройки из переменных окружения
+BOT_TOKEN = os.getenv('BOT_TOKEN', '8430319931:AAFrOPwJWGRIODbz-EApnbpANlphXHi1Wxk')
+ADMIN_USERNAME = os.getenv('ADMIN_USERNAME', 'Prd_ars')
+
+# Проверка наличия токена
+if not BOT_TOKEN or BOT_TOKEN == '':
+    logger.error("BOT_TOKEN не установлен! Установите переменную окружения BOT_TOKEN")
+    raise ValueError("BOT_TOKEN обязателен для работы бота")
+
+# Инициализация базы данных
+def init_db():
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    # Таблица администраторов
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS admins (
+            username TEXT PRIMARY KEY
+        )
+    ''')
+    
+    # Таблица кодов доступа
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS access_codes (
+            code TEXT PRIMARY KEY,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            used_by INTEGER,
+            used_at TIMESTAMP,
+            is_used INTEGER DEFAULT 0
+        )
+    ''')
+    
+    # Таблица пользователей и их состояний
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            state TEXT DEFAULT 'waiting_code',
+            current_page INTEGER DEFAULT 0,
+            has_access INTEGER DEFAULT 0,
+            lesson_completed INTEGER DEFAULT 0,
+            last_bot_message_id INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            last_activity TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    
+    # Добавляем колонки если их нет
+    try:
+        cursor.execute('ALTER TABLE users ADD COLUMN last_bot_message_id INTEGER')
+    except sqlite3.OperationalError:
+        pass
+    
+    # Таблица заявок на регистрацию
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS registration_applications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            username TEXT,
+            id_front_file_id TEXT,
+            id_back_file_id TEXT,
+            address_document_file_id TEXT,
+            passport_photo_file_id TEXT,
+            location_photo_file_id TEXT,
+            bank_info TEXT,
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(user_id)
+        )
+    ''')
+    
+    # Добавляем администратора
+    cursor.execute('INSERT OR IGNORE INTO admins (username) VALUES (?)', (ADMIN_USERNAME,))
+    
+    conn.commit()
+    conn.close()
+
+# Генерация уникального кода
+def generate_unique_code():
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    while True:
+        # Генерируем код из 8 символов
+        code = ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
+        
+        # Проверяем уникальность
+        cursor.execute('SELECT code FROM access_codes WHERE code = ?', (code,))
+        if not cursor.fetchone():
+            cursor.execute('INSERT INTO access_codes (code) VALUES (?)', (code,))
+            conn.commit()
+            conn.close()
+            return code
+    
+    conn.close()
+
+# Проверка является ли пользователь администратором
+def is_admin(username):
+    if not username:
+        return False
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT username FROM admins WHERE username = ?', (username,))
+    result = cursor.fetchone()
+    conn.close()
+    return result is not None
+
+# Получение состояния пользователя
+def get_user_state(user_id):
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT state, current_page, has_access, lesson_completed, last_bot_message_id FROM users WHERE user_id = ?', (user_id,))
+    result = cursor.fetchone()
+    conn.close()
+    if result:
+        return {
+            'state': result[0],
+            'current_page': result[1],
+            'has_access': result[2],
+            'lesson_completed': result[3],
+            'last_bot_message_id': result[4] if len(result) > 4 else None
+        }
+    return None
+
+# Сохранение message_id последнего сообщения бота
+def save_bot_message_id(user_id, message_id):
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('UPDATE users SET last_bot_message_id = ? WHERE user_id = ?', (message_id, user_id))
+    conn.commit()
+    conn.close()
+
+# Сохранение состояния пользователя
+def save_user_state(user_id, username, state=None, current_page=None, has_access=None, lesson_completed=None):
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    # Проверяем существует ли пользователь
+    cursor.execute('SELECT user_id FROM users WHERE user_id = ?', (user_id,))
+    exists = cursor.fetchone()
+    
+    if exists:
+        updates = []
+        params = []
+        
+        if state is not None:
+            updates.append('state = ?')
+            params.append(state)
+        if current_page is not None:
+            updates.append('current_page = ?')
+            params.append(current_page)
+        if has_access is not None:
+            updates.append('has_access = ?')
+            params.append(has_access)
+        if lesson_completed is not None:
+            updates.append('lesson_completed = ?')
+            params.append(lesson_completed)
+        
+        updates.append('last_activity = CURRENT_TIMESTAMP')
+        params.append(user_id)
+        
+        query = f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?"
+        cursor.execute(query, params)
+    else:
+        cursor.execute('''
+            INSERT INTO users (user_id, username, state, current_page, has_access, lesson_completed)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (user_id, username, state or 'waiting_code', current_page or 0, has_access or 0, lesson_completed or 0))
+    
+    conn.commit()
+    conn.close()
+
+# Проверка и использование кода
+def use_code(code, user_id):
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    cursor.execute('SELECT is_used FROM access_codes WHERE code = ?', (code.upper(),))
+    result = cursor.fetchone()
+    
+    if not result:
+        conn.close()
+        return False, "Код не найден"
+    
+    if result[0] == 1:
+        conn.close()
+        return False, "Код уже использован"
+    
+    # Помечаем код как использованный
+    cursor.execute('''
+        UPDATE access_codes 
+        SET is_used = 1, used_by = ?, used_at = CURRENT_TIMESTAMP 
+        WHERE code = ?
+    ''', (user_id, code.upper()))
+    
+    conn.commit()
+    conn.close()
+    return True, "Код успешно активирован"
+
+# Удаление доступа пользователя
+def revoke_user_access(user_id):
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('''
+        UPDATE users 
+        SET has_access = 0, state = 'waiting_code', current_page = 0, lesson_completed = 0
+        WHERE user_id = ?
+    ''', (user_id,))
+    conn.commit()
+    conn.close()
+
+# Функции для работы с заявками на регистрацию
+def create_registration_application(user_id, username):
+    """Создает новую заявку на регистрацию"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    # Проверяем, есть ли уже заявка в процессе
+    cursor.execute('SELECT id FROM registration_applications WHERE user_id = ? AND status = "pending"', (user_id,))
+    existing = cursor.fetchone()
+    
+    if existing:
+        conn.close()
+        return existing[0]
+    
+    cursor.execute('''
+        INSERT INTO registration_applications (user_id, username, status)
+        VALUES (?, ?, 'pending')
+    ''', (user_id, username))
+    
+    application_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return application_id
+
+def update_registration_application(user_id, field, value):
+    """Обновляет поле в заявке на регистрацию"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute(f'UPDATE registration_applications SET {field} = ? WHERE user_id = ? AND status = "pending"', (value, user_id))
+    conn.commit()
+    conn.close()
+
+def get_registration_application(user_id):
+    """Получает заявку на регистрацию пользователя"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM registration_applications WHERE user_id = ? AND status = "pending"', (user_id,))
+    result = cursor.fetchone()
+    conn.close()
+    return result
+
+def complete_registration(user_id):
+    """Завершает регистрацию - меняет статус на completed"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('UPDATE registration_applications SET status = "completed" WHERE user_id = ? AND status = "pending"', (user_id,))
+    conn.commit()
+    conn.close()
+
+def delete_registration_application(application_id):
+    """Удаляет заявку на регистрацию"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM registration_applications WHERE id = ?', (application_id,))
+    conn.commit()
+    conn.close()
+
+def delete_user_registration_data(user_id):
+    """Удаляет все данные регистрации пользователя"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM registration_applications WHERE user_id = ?', (user_id,))
+    conn.commit()
+    conn.close()
+
+def get_all_registration_applications():
+    """Получает все завершенные заявки на регистрацию"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT id, user_id, username, created_at FROM registration_applications WHERE status = "completed" ORDER BY created_at DESC')
+    results = cursor.fetchall()
+    conn.close()
+    return results
+
+def get_registration_application_index(application_id):
+    """Получает индекс заявки в списке и общее количество заявок"""
+    applications = get_all_registration_applications()
+    for index, app in enumerate(applications):
+        if app[0] == application_id:
+            return index, len(applications)
+    return None, len(applications)
+
+def get_registration_application_by_id(application_id):
+    """Получает заявку по ID"""
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    cursor.execute('SELECT * FROM registration_applications WHERE id = ?', (application_id,))
+    result = cursor.fetchone()
+    conn.close()
+    return result
+
+
+# Тексты для первого урока (разделены на страницы)
+LESSON_1_PAGES = [
+    """🎯 <b>Добро пожаловать в международный криптопроект Bayzen!</b>
+
+Это уникальная возможность для заработка без финансовых вложений с вашей стороны.
+
+<b>Что от вас требуется:</b>
+• Вам будут отправляться денежные средства
+• Ваша задача - накапливать эти средства
+• Когда оператор даст команду на вывод и предоставит реквизиты, вы переводите указанную сумму на указанный адрес""",
+    
+    """💰 <b>Система вознаграждений:</b>
+
+За каждые <b>$150</b>, которые вы обработаете, вы получаете <b>$3</b> в качестве вознаграждения.
+
+<b>Возможности заработка:</b>
+• Ваш доход напрямую зависит от вашей активности
+• Чем больше операций вы выполняете, тем выше ваш заработок
+• Все операции прозрачны и контролируются операторами
+• Выплаты производятся регулярно и без задержек""",
+    
+    """📈 <b>Карьерный рост и развитие:</b>
+
+<b>Первый этап карьерного роста:</b>
+• Начальная ставка: <b>$3</b> за каждые $150 обработанных средств
+• Пригласите <b>3 активных пользователей</b>, которые начнут работать
+• После этого ваше вознаграждение повышается до <b>$5</b> за каждые $150
+• Это ваш первый шаг к увеличению дохода
+
+<b>Следующий этап карьерного роста:</b>
+• После достижения первого уровня и приглашения 3 пользователей
+• За каждого дополнительного приглашенного пользователя
+• Если ваши приглашенные пользователи суммарно выполнят <b>50 выводов</b>
+• Вы получите <b>$50</b> за каждого такого пользователя
+• Это открывает новые возможности для значительного увеличения дохода""",
+    
+    """✅ <b>Преимущества работы с нами:</b>
+
+• Без финансовых вложений
+• Прозрачная система выплат
+• Международный масштаб проекта
+• Поддержка операторов 24/7
+• Возможность роста дохода через реферальную программу""",
+    
+    """📱 <b>Процесс работы - шаг за шагом:</b>
+
+<b>Шаг 1 - Получение средств:</b>
+На ваш баланс поступают денежные средства частями, например: 3000 сом, 5000 сом, 4500 сом и так далее.
+
+<b>Шаг 2 - Отчетность менеджеру:</b>
+• После каждого поступления средств вы <b>немедленно</b> отправляете скриншот баланса менеджеру
+• Это необходимо для контроля и учета всех поступлений
+• Менеджер должен быть в курсе всех операций в реальном времени
+
+<b>Шаг 3 - Команда на вывод:</b>
+Когда менеджер видит, что накопилось достаточное количество средств, он дает вам команду на вывод и предоставляет реквизиты для перевода.""",
+    
+    """💵 <b>Пример первого вывода:</b>
+
+<b>Ситуация:</b>
+Накопилось 23,000 сом. Менеджер дал команду на вывод.
+
+<b>Расчет:</b>
+1. Конвертируем в доллары:
+   23,000 сом ÷ 87 (курс) = 264$
+
+2. Считаем выводы:
+   264$ можно разделить как: 150$ + 114$
+   
+3. Результат:
+   • <b>1 вывод</b> на сумму 150$ → вы получаете <b>3$</b> вознаграждения
+   • Остаток 114$ (меньше 150$) переносится на следующие операции
+
+<b>Итого после первого вывода:</b>
+✅ 1 вывод = 3$ заработка
+💾 Остаток: 114$""",
+    
+    """💵 <b>Пример второго вывода:</b>
+
+<b>Ситуация:</b>
+Снова накопилось 28,000 сом. Менеджер дал команду на второй вывод в течение дня.
+
+<b>Расчет:</b>
+1. Конвертируем новую сумму:
+   28,000 сом ÷ 87 = 321$
+   
+2. Добавляем остаток с прошлого раза:
+   321$ + 114$ (остаток) = 435$
+   
+3. Считаем первый вывод из этой суммы:
+   435$ - 150$ = 285$ (остаток)
+   
+4. Проверяем остаток:
+   285$ больше 150$, значит можно сделать еще один вывод
+   285$ - 150$ = 135$ (новый остаток)
+   
+<b>Результат:</b>
+• Из этой операции: <b>2 вывода</b> по 150$ = <b>6$</b> вознаграждения
+• Остаток 135$ переносится на следующие операции
+
+<b>Общий итог за день (с учетом первого вывода):</b>
+✅ 3 вывода = 9$ заработка
+💾 Остаток: 135$""",
+    
+    """📊 <b>Расчет за весь день:</b>
+
+<b>Пример расчета за 10.11.2025:</b>
+
+<b>Общая сумма за день:</b> 114,055 сом
+
+<b>Конвертация в доллары:</b>
+114,055 сом ÷ 87 = 1,310.98$
+
+<b>Первый этап расчетов:</b>
+За сегодня <b>5 выводов</b>, каждый по 150$:
+5 × 150$ = 750$
+Остаток: 1,310.98$ - 750$ = 560.98$
+
+<b>Второй этап - обработка остатка:</b>
+Остаток 560.98$ можно разделить:
+• 150$ + 150$ + 150$ + 110.98$ = 560.98$
+• Это дает еще <b>3 вывода</b> по 150$
+• Остаток 110.98$ переносится на следующий день
+
+<b>Итого за день:</b>
+✅ 5 выводов + 3 вывода = <b>8 выводов</b>
+💰 8 выводов × 3$ = <b>24$</b> (или 2,088 сом)
+💾 Остаток на завтра: 110.98$
+
+<b>Важно:</b>
+В течение дня можно сделать очень много выводов и заработать значительную сумму!""",
+    
+    """🚀 <b>Потенциал заработка:</b>
+
+<b>На начальном уровне:</b>
+• За 8 выводов вы получаете: 24$ (2,088 сом)
+• Легкий и прозрачный способ заработка
+
+<b>После карьерного роста:</b>
+• При вознаграждении 5$ за каждый вывод
+• За те же 8 выводов: 40$ (3,480 сом)
+• Ваш доход увеличивается на 67%!
+
+<b>Возможности:</b>
+• В течение дня можно сделать множество выводов
+• Ваш заработок растет с каждым выводом
+• Остатки накапливаются и учитываются в следующих операциях
+
+Чем активнее вы работаете, тем больше зарабатываете!""",
+    
+    """📅 <b>Система выплат:</b>
+
+<b>Выплаты производятся два раза в неделю:</b>
+
+<b>Первая выплата - Суббота:</b>
+• Вы получаете деньги за вторник, среду, четверг и пятницу
+• Суммируются все выводы за эти 4 дня
+• Полный расчет вашего заработка
+
+<b>Вторая выплата - Вторник:</b>
+• Вы получаете деньги за субботу, воскресенье и понедельник
+• Суммируются все выводы за эти 3 дня
+• Регулярные выплаты без задержек
+
+<b>Преимущества:</b>
+✅ Прозрачная система расчетов
+✅ Регулярные выплаты
+✅ Быстрое получение заработанных средств
+✅ Все выплаты контролируются операторами
+
+Готовы начать зарабатывать?"""
+]
+
+# Функция для удаления документов заявки из чата
+async def cleanup_registration_documents(context: ContextTypes.DEFAULT_TYPE, chat_id=None):
+    """Удаляет все документы заявки из чата
+    
+    Args:
+        context: Контекст бота
+        chat_id: ID чата (опционально, если не указан, будет получен из update)
+    """
+    # Инициализируем user_data, если его нет
+    if not hasattr(context, 'user_data') or context.user_data is None:
+        context.user_data = {}
+        return
+    
+    # Получаем список документов для удаления
+    previous_doc_messages = context.user_data.get('registration_doc_messages', [])
+    if not previous_doc_messages:
+        return
+    
+    # Если chat_id не передан, пытаемся получить его из контекста
+    # (это fallback, но лучше передавать chat_id явно)
+    if not chat_id:
+        # Пытаемся получить из bot_data (если доступно)
+        return
+    
+    # Удаляем все документы предыдущей заявки
+    for msg_id in previous_doc_messages:
+        try:
+            await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        except Exception:
+            # Игнорируем ошибки при удалении (сообщение могло быть уже удалено)
+            pass
+    
+    # Очищаем список
+    context.user_data['registration_doc_messages'] = []
+
+# Показ меню администратора
+async def show_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Получаем chat_id для удаления документов
+    if update.callback_query:
+        chat_id = update.callback_query.message.chat_id
+    elif update.effective_chat:
+        chat_id = update.effective_chat.id
+    else:
+        chat_id = update.message.chat_id if update.message else None
+    
+    # Удаляем документы заявок при возврате в меню
+    if chat_id:
+        await cleanup_registration_documents(context, chat_id)
+    
+    keyboard = [
+        [InlineKeyboardButton("🔑 Сгенерировать код доступа", callback_data="admin_generate_code")],
+        [InlineKeyboardButton("📊 Статистика", callback_data="admin_stats")],
+        [InlineKeyboardButton("👥 Пользователи", callback_data="admin_users")],
+        [InlineKeyboardButton("📁 Заявки на регистрацию", callback_data="admin_registrations")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    text = "👑 <b>Панель администратора</b>\n\nВыберите действие:"
+    
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=reply_markup, parse_mode='HTML')
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='HTML')
+
+# Команда /start
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    username = update.effective_user.username
+    
+    # Проверяем, является ли пользователь администратором
+    if is_admin(username):
+        await show_admin_menu(update, context)
+        return
+    
+    user_state = get_user_state(user_id)
+    
+    if not user_state:
+        save_user_state(user_id, username, 'waiting_code', 0, 0, 0)
+        user_state = {'state': 'waiting_code', 'has_access': 0, 'current_page': 0, 'lesson_completed': 0}
+    
+    if user_state['has_access'] == 0 or user_state['state'] == 'waiting_code':
+        # Пользователь должен ввести код
+        admin_link = f"https://t.me/{ADMIN_USERNAME}"
+        message_text = f"""🔐 <b>Добро пожаловать!</b>
+
+Для доступа к боту необходимо ввести уникальный код доступа.
+
+Получить код можно у администратора: <a href="{admin_link}">@{ADMIN_USERNAME}</a>
+
+Введите код доступа:"""
+        
+        sent_message = await update.message.reply_text(message_text, parse_mode='HTML')
+        save_user_state(user_id, username, 'waiting_code')
+        save_bot_message_id(user_id, sent_message.message_id)
+    else:
+        # Пользователь уже имеет доступ - показываем главное меню
+        await show_main_menu(update, context)
+
+# Показ главного меню
+async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [
+        [InlineKeyboardButton("📚 Информация о проекте", callback_data="lesson_1")],
+        [InlineKeyboardButton("💰 Расчет дохода", callback_data="button_2")],
+        [InlineKeyboardButton("📝 Регистрация", callback_data="button_3")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    text = "🏠 <b>Главное меню</b>\n\nВыберите раздел:"
+    
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=reply_markup, parse_mode='HTML')
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='HTML')
+
+# Обработка первого урока с пагинацией
+async def handle_lesson_1(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    user_id = query.from_user.id
+    user_state = get_user_state(user_id)
+    current_page = user_state['current_page'] if user_state else 0
+    
+    action = query.data
+    
+    if action == "lesson_1":
+        current_page = 0
+        save_user_state(user_id, None, 'lesson_1', 0)
+    elif action == "lesson_next":
+        current_page = min(current_page + 1, len(LESSON_1_PAGES) - 1)
+        save_user_state(user_id, None, 'lesson_1', current_page)
+    elif action == "lesson_prev":
+        current_page = max(current_page - 1, 0)
+        save_user_state(user_id, None, 'lesson_1', current_page)
+    elif action == "lesson_main":
+        await show_main_menu(update, context)
+        return
+    elif action == "lesson_continue_yes":
+        # Пользователь согласился продолжить - переходим на 2-ю кнопку (расчет дохода)
+        save_user_state(user_id, None, 'calc_intro', 0, 1, 1)
+        await handle_button_2(update, context)
+        return
+    elif action == "lesson_continue_no":
+        # Пользователь отказался - удаляем доступ
+        revoke_user_access(user_id)
+        await query.edit_message_text(
+            "❌ Доступ закрыт. Для повторного входа обратитесь к администратору за новым кодом.",
+            parse_mode='HTML'
+        )
+        return
+    
+    # Формируем клавиатуру
+    keyboard = []
+    
+    # Если это последняя страница - особый порядок кнопок
+    if current_page == len(LESSON_1_PAGES) - 1:
+        # Сначала кнопки Да/Нет
+        keyboard.append([
+            InlineKeyboardButton("✅ Да, продолжаю", callback_data="lesson_continue_yes"),
+            InlineKeyboardButton("❌ Нет, отказываюсь", callback_data="lesson_continue_no")
+        ])
+        # Затем кнопки Назад и Главное меню в одном ряду
+        bottom_buttons = []
+        if current_page > 0:
+            bottom_buttons.append(InlineKeyboardButton("◀️ Назад", callback_data="lesson_prev"))
+        bottom_buttons.append(InlineKeyboardButton("🏠 Главное меню", callback_data="lesson_main"))
+        keyboard.append(bottom_buttons)
+    else:
+        # Для остальных страниц - обычный порядок
+        nav_buttons = []
+        if current_page > 0:
+            nav_buttons.append(InlineKeyboardButton("◀️ Назад", callback_data="lesson_prev"))
+        if current_page < len(LESSON_1_PAGES) - 1:
+            nav_buttons.append(InlineKeyboardButton("Вперед ▶️", callback_data="lesson_next"))
+        
+        if nav_buttons:
+            keyboard.append(nav_buttons)
+        
+        # Кнопка "Главное меню"
+        keyboard.append([InlineKeyboardButton("🏠 Главное меню", callback_data="lesson_main")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    page_text = LESSON_1_PAGES[current_page]
+    page_info = f"\n\n📄 Страница {current_page + 1} из {len(LESSON_1_PAGES)}"
+    
+    await query.edit_message_text(
+        page_text + page_info,
+        reply_markup=reply_markup,
+        parse_mode='HTML'
+    )
+
+# Тексты для раздела "Расчет дохода" (11 страниц)
+CALC_INTRO_PAGES = [
+    """🎉 <b>Отличная новость!</b>
+
+Вам не нужно вручную считать каждую свою прибыль!
+
+Мы предоставили вам специального бота-калькулятора, который автоматически рассчитает все ваши доходы.
+
+<b>Как это работает:</b>
+• В конце дня вы суммируете все свои выводы
+• Получаете общую сумму в сомах
+• Вводите данные в бота
+• Бот автоматически рассчитает ваш доход!""",
+    
+    """💡 <b>Преимущества калькулятора:</b>
+
+✅ Автоматический расчет всех операций
+✅ Учет остатков с предыдущих дней
+✅ Точный подсчет количества выводов
+✅ Мгновенный результат
+✅ Готовый текст для копирования
+
+<b>Это сэкономит вам время и исключит ошибки в расчетах!</b>
+
+Теперь вы можете быстро и точно узнать свой доход за любой день.""",
+    
+    """📋 <b>Что вам понадобится для расчета:</b>
+
+Перед началом расчета подготовьте следующую информацию:
+
+1. <b>Общая сумма всех выводов</b> - сложите все суммы, которые вы выводили в течение дня в сомах
+
+2. <b>Дата работы</b> - день, за который вы делаете расчет (формат: ДД.ММ.ГГГГ)
+
+3. <b>Курс доллара</b> - актуальный курс на покупку на момент расчетов
+
+4. <b>Количество выводов</b> - сколько раз вы выводили деньги за день
+
+5. <b>Остаток с прошлого дня</b> (если есть) - сумма в долларах, оставшаяся с предыдущего дня""",
+    
+    """💵 <b>Шаг 1: Общая сумма в сомах</b>
+
+В конце рабочего дня сложите все суммы выводов, которые вы делали в течение дня.
+
+<b>Как правильно посчитать:</b>
+• Вспомните все выводы, которые вы делали за день
+• Сложите все суммы вместе
+• Получите общую сумму в сомах
+
+<b>Пример:</b>
+• Первый вывод: 23,000 сом
+• Второй вывод: 28,000 сом
+• Третий вывод: 15,000 сом
+• Четвертый вывод: 21,560 сом
+
+<b>Общая сумма:</b> 87,560 сом
+
+Бот попросит вас ввести эту сумму. Вы можете ввести любую свою сумму.""",
+    
+    """📅 <b>Шаг 2: Дата работы</b>
+
+Укажите дату, за которую вы делаете расчет.
+
+<b>Формат даты:</b> ДД.ММ.ГГГГ
+
+<b>Важно:</b>
+• Используйте точки (.) для разделения чисел
+• Первые две цифры - день (01-31)
+• Следующие две цифры - месяц (01-12)
+• Последние четыре цифры - год (например, 2025)
+
+<b>Примеры правильного формата:</b>
+• 10.11.2025
+• 15.12.2025
+• 01.01.2026
+
+Бот попросит вас ввести дату именно в этом формате.""",
+    
+    """💲 <b>Шаг 3: Курс доллара</b>
+
+Вам нужно узнать актуальный курс доллара на момент расчетов.
+
+<b>Важно:</b> Смотрите курс на <b>покупку</b>, а не на продажу!
+
+<b>Где посмотреть курс:</b>
+• Банковские приложения
+• Обменные пункты
+• Финансовые сайты
+• Курсы валют в интернете
+• Справочные службы банков
+
+<b>Пример:</b> Если курс доллара к сому составляет 87 сом за 1 доллар, введите: 87
+
+<b>Помните:</b> Курс может изменяться, поэтому всегда используйте актуальный курс на момент расчетов.""",
+    
+    """💰 <b>Шаг 4: Количество выводов</b>
+
+Подсчитайте, сколько раз в течение дня вы выводили деньги.
+
+<b>Что считается выводом:</b>
+Каждый раз, когда менеджер давал вам команду на вывод и вы переводили деньги на указанный реквизит - это один вывод.
+
+<b>Как правильно подсчитать:</b>
+• Вспомните все случаи, когда вы переводили деньги
+• Подсчитайте общее количество таких операций
+• Введите это число
+
+<b>Пример:</b>
+• Утро: 1 вывод
+• День: 2 вывода
+• Вечер: 1 вывод
+
+<b>Итого:</b> 4 вывода за день
+
+Бот попросит вас ввести это число.""",
+    
+    """📊 <b>Шаг 5: Остаток с прошлого дня</b>
+
+Если в конце предыдущего рабочего дня у вас остался остаток (сумма меньше 150$), который вы перенесли на следующий день, вам нужно указать эту сумму.
+
+<b>Когда остаток есть:</b>
+• Вы вчера делали расчет
+• В результате осталась сумма меньше 150$
+• Вы эту сумму оставили на сегодня
+• Эту сумму нужно добавить к сегодняшним расчетам
+
+<b>Когда остатка нет:</b>
+• Это ваш первый день работы
+• Вчера у вас не было остатка
+• Вы использовали весь остаток вчера
+• Остаток был нулевым
+
+Бот спросит у вас: "Есть ли остаток с прошлого дня?" - вы ответите "Да" или "Нет".
+
+Если выберете "Да", бот попросит ввести остаток в долларах.""",
+    
+    """🎯 <b>Как работает автоматический расчет:</b>
+
+После того, как вы введете все данные, бот автоматически выполнит следующие расчеты:
+
+1. <b>Конвертация в доллары</b>
+   Бот переведет общую сумму из сом в доллары по указанному курсу
+
+2. <b>Добавление остатка</b>
+   Если был остаток с прошлого дня, бот добавит его к общей сумме
+
+3. <b>Расчет основных выводов</b>
+   Бот посчитает сумму всех выводов, которые вы указали (количество × 150$)
+
+4. <b>Расчет остатка</b>
+   Бот вычтет сумму выводов из общей суммы и получит остаток
+
+5. <b>Дополнительные выводы</b>
+   Если остаток больше или равен 150$, бот посчитает, сколько еще выводов можно сделать
+
+6. <b>Финальный расчет</b>
+   Бот определит общее количество выводов и сумму, которая останется на следующий день""",
+    
+    """✅ <b>Что вы получите в результате:</b>
+
+Бот предоставит вам готовый текст с расчетом, который включает:
+
+• <b>Общую сумму за день</b> в сомах и долларах
+• <b>Количество основных выводов</b>, которые вы указали
+• <b>Сумму этих выводов</b> в долларах
+• <b>Остаток</b> после основных выводов
+• <b>Дополнительные выводы</b> из остатка (если остаток больше 150$)
+• <b>Финальный остаток</b> на следующий день
+• <b>Общее количество выводов</b> за день
+
+<b>Этот текст вы сможете:</b>
+• Скопировать и отправить менеджеру
+• Сохранить для учета
+• Использовать для отчетности
+• Показать при расчете заработка
+
+Все расчеты будут точными и готовыми к использованию!""",
+    
+    """🚀 <b>Начинаем расчет!</b>
+
+Теперь, когда вы знаете, как работает калькулятор и что нужно подготовить, давайте начнем!
+
+Бот будет последовательно спрашивать у вас:
+1. Общую сумму в сомах
+2. Дату работы
+3. Курс доллара
+4. Количество выводов
+5. Остаток с прошлого дня (если есть)
+
+<b>Просто отвечайте на вопросы бота, и он автоматически рассчитает ваш доход!</b>
+
+<b>Важно:</b> Вводите данные внимательно и проверяйте их перед отправкой. От точности введенных данных зависит точность расчета.
+
+После того как вы введете все данные, бот мгновенно покажет вам результат расчета."""
+]
+
+# Обработка раздела "Расчет дохода" с пагинацией
+async def handle_calc_intro(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query:
+        await query.answer()
+        user_id = query.from_user.id
+    else:
+        user_id = update.effective_user.id
+    
+    user_state = get_user_state(user_id)
+    current_page = user_state['current_page'] if user_state else 0
+    
+    action = query.data if query else None
+    
+    if action == "calc_intro_next":
+        # Проверяем, не на последней ли мы странице
+        if current_page == len(CALC_INTRO_PAGES) - 1:
+            # Если на последней странице и нажали "Вперед" - показываем вопрос о готовности
+            save_user_state(user_id, None, 'calc_ready_ask')
+            text = "🚀 <b>Готовы стать участником проекта и приступить к работе?</b>"
+            
+            keyboard = [
+                [
+                    InlineKeyboardButton("✅ Да", callback_data="calc_ready_yes"),
+                    InlineKeyboardButton("❌ Нет", callback_data="calc_ready_no")
+                ],
+                [
+                    InlineKeyboardButton("◀️ Назад", callback_data="calc_intro_prev"),
+                    InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")
+                ]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            
+            if query:
+                await query.edit_message_text(text, reply_markup=reply_markup, parse_mode='HTML')
+            else:
+                await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='HTML')
+            return
+        else:
+            # Переходим на следующую страницу
+            current_page = min(current_page + 1, len(CALC_INTRO_PAGES) - 1)
+            save_user_state(user_id, None, 'calc_intro', current_page)
+    elif action == "calc_intro_prev":
+        # Проверяем, не находимся ли мы на экране "Готовы продолжить?"
+        user_state = get_user_state(user_id)
+        if user_state and user_state['state'] == 'calc_ready_ask':
+            # Возвращаемся на последнюю страницу
+            current_page = len(CALC_INTRO_PAGES) - 1
+            save_user_state(user_id, None, 'calc_intro')
+        else:
+            current_page = max(current_page - 1, 0)
+        save_user_state(user_id, None, 'calc_intro', current_page)
+    
+    # Формируем клавиатуру для страниц
+    keyboard = []
+    
+    nav_buttons = []
+    if current_page > 0:
+        nav_buttons.append(InlineKeyboardButton("◀️ Назад", callback_data="calc_intro_prev"))
+    nav_buttons.append(InlineKeyboardButton("Вперед ▶️", callback_data="calc_intro_next"))
+    
+    if nav_buttons:
+        keyboard.append(nav_buttons)
+    
+    keyboard.append([InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    page_text = CALC_INTRO_PAGES[current_page]
+    page_info = f"\n\n📄 Страница {current_page + 1} из {len(CALC_INTRO_PAGES)}"
+    
+    if query:
+        await query.edit_message_text(page_text + page_info, reply_markup=reply_markup, parse_mode='HTML')
+    else:
+        await update.message.reply_text(page_text + page_info, reply_markup=reply_markup, parse_mode='HTML')
+
+# Обработка второй кнопки (Расчет дохода)
+async def handle_button_2(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    
+    user_id = query.from_user.id
+    save_user_state(user_id, None, 'calc_intro', 0)
+    await handle_calc_intro(update, context)
+
+# Обработка третьей кнопки (Регистрация)
+async def handle_button_3(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query:
+        await query.answer()
+        user_id = query.from_user.id
+    else:
+        user_id = update.effective_user.id
+    
+    username = update.effective_user.username if update.effective_user else query.from_user.username
+    
+    # Создаем или получаем заявку на регистрацию
+    create_registration_application(user_id, username)
+    
+    # Этап 1: Приветственный этап
+    welcome_text = """👋 <b>Рады видеть вас!</b>
+
+Мы попросим только минимум документов, чтобы подтвердить вашу личность. Всё лишнее можно замазать — мы принимаем только те данные, которые необходимы для регистрации.
+
+Если готовы — нажмите «Начать», и я проведу вас по каждому шагу."""
+    
+    keyboard = [
+        [InlineKeyboardButton("✅ Начать", callback_data="reg_start")],
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    save_user_state(user_id, username, 'registration_welcome', 0)
+    
+    if query:
+        # Проверяем, есть ли фото в текущем сообщении
+        current_message = query.message
+        has_photo = current_message.photo is not None and len(current_message.photo) > 0
+        
+        # Если есть фото, удаляем старое сообщение и отправляем новое текстовое
+        if has_photo:
+            try:
+                await context.bot.delete_message(chat_id=user_id, message_id=current_message.message_id)
+                # Отправляем новое текстовое сообщение
+                sent_msg = await context.bot.send_message(
+                    chat_id=user_id,
+                    text=welcome_text,
+                    reply_markup=reply_markup,
+                    parse_mode='HTML'
+                )
+                save_bot_message_id(user_id, sent_msg.message_id)
+            except Exception:
+                # Если не удалось удалить, пытаемся отредактировать текст
+                try:
+                    edited_msg = await query.edit_message_text(welcome_text, reply_markup=reply_markup, parse_mode='HTML')
+                    if hasattr(edited_msg, 'message_id'):
+                        save_bot_message_id(user_id, edited_msg.message_id)
+                    else:
+                        save_bot_message_id(user_id, query.message.message_id)
+                except Exception:
+                    # Если не удалось отредактировать, отправляем новое
+                    sent_msg = await context.bot.send_message(
+                        chat_id=user_id,
+                        text=welcome_text,
+                        reply_markup=reply_markup,
+                        parse_mode='HTML'
+                    )
+                    save_bot_message_id(user_id, sent_msg.message_id)
+        else:
+            # Если нет фото, редактируем текст
+            try:
+                edited_msg = await query.edit_message_text(welcome_text, reply_markup=reply_markup, parse_mode='HTML')
+                # Сохраняем message_id для дальнейшего редактирования
+                if hasattr(edited_msg, 'message_id'):
+                    save_bot_message_id(user_id, edited_msg.message_id)
+                else:
+                    save_bot_message_id(user_id, query.message.message_id)
+            except Exception:
+                # Если не удалось отредактировать, отправляем новое
+                sent_msg = await context.bot.send_message(
+                    chat_id=user_id,
+                    text=welcome_text,
+                    reply_markup=reply_markup,
+                    parse_mode='HTML'
+                )
+                save_bot_message_id(user_id, sent_msg.message_id)
+    else:
+        sent_msg = await update.message.reply_text(welcome_text, reply_markup=reply_markup, parse_mode='HTML')
+        save_bot_message_id(user_id, sent_msg.message_id)
+
+# Обработка этапов регистрации
+async def handle_registration_stage(update: Update, context: ContextTypes.DEFAULT_TYPE, stage, edit_message_id=None):
+    """Обработка конкретного этапа регистрации с редактированием сообщения"""
+    query = update.callback_query
+    user_id = query.from_user.id if query else update.effective_user.id
+    username = query.from_user.username if query else update.effective_user.username
+    
+    # Получаем message_id для редактирования
+    if not edit_message_id:
+        if query:
+            edit_message_id = query.message.message_id
+        else:
+            # Если нет query, получаем из состояния
+            user_state = get_user_state(user_id)
+            edit_message_id = user_state.get('last_bot_message_id') if user_state else None
+    
+    # Сохраняем message_id для дальнейшего редактирования
+    if edit_message_id:
+        save_bot_message_id(user_id, edit_message_id)
+    
+    stage_texts = {
+        'id_front': """📸 <b>Этап 1/7: Лицевая сторона ID-карты</b>
+
+Отправьте фото лицевой стороны ID‑карты. Оставьте видимыми только ФИО, дату рождения и фото. Остальное можно закрыть.""",
+        
+        'id_back': """📸 <b>Этап 2/7 — Обратная сторона ID-карты</b>
+
+<b>Что нужно отправить:</b>
+Фото обратной стороны вашей ID-карты.
+
+<b>Оставьте видимыми обязательно:</b>
+• Фамилия, имя, отчество (ФИО)
+• Любые данные, которые идентифицируют вас как владельца карты (если есть необходимые для проверки отметки).
+
+<b>Что можно скрыть или замазать:</b>
+• Номера и коды
+• Штрих-коды, служебные надписи
+• Любую другую информацию, которую вы не хотите показывать""",
+        
+        'address': """📄 <b>Этап 3/7 — Документ с адресом прописки</b>
+
+Для этого шага нужно отправить <b>документ с адресом прописки</b>.
+
+1. Зайдите в приложение <b>Tunduk</b> → раздел <b>«Идентификационная карта»</b>.
+
+2. Сделайте скриншот страницы с адресом прописки.
+
+Также можно отправить фотографию оригинального документа своей прописки.""",
+        
+        'passport_photo': """📷 <b>Этап 4/7 — Фото с паспортом в руках</b>
+
+На этом шаге нужно отправить фотографию, где вы держите паспорт.
+
+<b>Что обязательно должно быть видно:</b>
+• Ваше лицо
+• Страница паспорта с ФИО и датой рождения
+
+<b>Что можно скрыть или замазать:</b>
+• Серии и номера паспорта""",
+        
+        'location': """📍 <b>Этап 5/7: Скриншот местоположения</b>
+
+Отправьте скриншот вашего текущего местоположения.
+
+<b>Требования:</b>
+• Скриншот с устройства
+• Местоположение видно на карте
+• <b>Четко видно название улицы</b>""",
+        
+        'bank_info': """💳 <b>Информация о банковских картах</b>
+
+Напишите информацию о ваших банковских картах.
+
+<b>Укажите:</b>
+• Названия банков
+• Платежные системы (Visa, Элкарт)
+
+<b>Пример:</b>
+Банк: MBank (Visa)
+Банк: KICB (Элкарт)
+
+Отправьте информацию текстом.""",
+        
+        'legal': """⚖️ <b>Завершение регистрации</b>
+
+Перед завершением ознакомьтесь с условиями:
+
+• Все данные будут проверены администратором.
+
+• Вы <b>обязуетесь работать честно</b> и предоставлять достоверную информацию.
+
+• Если во время работы вы решите оставить отправленные вам деньги и пропасть, вы будете <b>нести полную ответственность за свои действия</b>. В этом случае мы передадим данные органам власти и сможем найти вас по паспорту или по банковской карте.
+
+• Работайте честно, чтобы не испортить свою репутацию.
+
+• Администратор свяжется с вами после проверки.
+
+Вы принимаете условия, подтверждаете честную работу и соглашаетесь на обработку персональных данных?"""
+    }
+    
+    # Соответствие этапов и фото из папки images
+    # Используем абсолютный путь относительно рабочей директории
+    base_path = os.path.dirname(os.path.abspath(__file__))
+    stage_images = {
+        'id_front': os.path.join(base_path, 'images', '1.jpg'),
+        'id_back': os.path.join(base_path, 'images', '2.jpg'),
+        'address': os.path.join(base_path, 'images', '3.jpg'),
+        'passport_photo': os.path.join(base_path, 'images', '4.jpg'),
+        'location': os.path.join(base_path, 'images', '5.jpg')
+    }
+    
+    stage_states = {
+        'id_front': 'registration_id_front',
+        'id_back': 'registration_id_back',
+        'address': 'registration_address',
+        'passport_photo': 'registration_passport_photo',
+        'location': 'registration_location',
+        'bank_info': 'registration_bank_info',
+        'legal': 'registration_legal'
+    }
+    
+    text = stage_texts.get(stage, "")
+    state = stage_states.get(stage, 'registration')
+    
+    save_user_state(user_id, username, state, 0)
+    
+    if stage == 'legal':
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ Принимаю условия", callback_data="reg_accept"),
+                InlineKeyboardButton("❌ Отказываюсь", callback_data="reg_decline")
+            ],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+        ]
+    elif stage == 'bank_info':
+        # Для этапа bank_info тоже нужна кнопка "Назад"
+        keyboard = [
+            [InlineKeyboardButton("◀️ Назад", callback_data="reg_back")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+        ]
+    else:
+        keyboard = [
+            [InlineKeyboardButton("◀️ Назад", callback_data="reg_back")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+        ]
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    # Получаем chat_id для отправки сообщений
+    if query and query.message:
+        chat_id = query.message.chat_id
+    else:
+        chat_id = user_id  # Для личных сообщений chat_id = user_id
+    
+    # Если есть фото для этого этапа и есть message_id для редактирования
+    if stage in stage_images and edit_message_id:
+        image_path = stage_images[stage]
+        logger.info(f"Попытка загрузить изображение для этапа {stage}: {image_path}")
+        if os.path.exists(image_path):
+            logger.info(f"Изображение найдено: {image_path}")
+            try:
+                # Редактируем сообщение, отправляя фото с текстом
+                with open(image_path, 'rb') as photo:
+                    await context.bot.edit_message_media(
+                        chat_id=chat_id,
+                        message_id=edit_message_id,
+                        media=InputMediaPhoto(media=photo, caption=text, parse_mode='HTML'),
+                        reply_markup=reply_markup
+                    )
+                save_bot_message_id(user_id, edit_message_id)
+                logger.info(f"Изображение успешно отправлено для этапа {stage}")
+                return
+            except Exception as e:
+                logger.error(f"Ошибка при редактировании сообщения с фото: {e}")
+                # Если не удалось отредактировать медиа, отправляем новое фото
+                try:
+                    with open(image_path, 'rb') as photo:
+                        sent_msg = await context.bot.send_photo(
+                            chat_id=chat_id,
+                            photo=photo,
+                            caption=text,
+                            reply_markup=reply_markup,
+                            parse_mode='HTML'
+                        )
+                        save_bot_message_id(user_id, sent_msg.message_id)
+                    logger.info(f"Изображение отправлено как новое сообщение для этапа {stage}")
+                    # Удаляем старое сообщение
+                    try:
+                        await context.bot.delete_message(chat_id=chat_id, message_id=edit_message_id)
+                    except Exception:
+                        pass
+                    return
+                except Exception as e2:
+                    logger.error(f"Ошибка при отправке нового фото: {e2}")
+                    pass
+        else:
+            logger.warning(f"Изображение не найдено по пути: {image_path}")
+            # Пробуем альтернативные пути
+            alt_paths = [
+                os.path.join('images', os.path.basename(image_path)),
+                os.path.join('/app', 'images', os.path.basename(image_path)),
+                image_path.replace(base_path, ''),
+                'images/' + os.path.basename(image_path)
+            ]
+            for alt_path in alt_paths:
+                if os.path.exists(alt_path):
+                    logger.info(f"Найдено изображение по альтернативному пути: {alt_path}")
+                    try:
+                        with open(alt_path, 'rb') as photo:
+                            sent_msg = await context.bot.send_photo(
+                                chat_id=chat_id,
+                                photo=photo,
+                                caption=text,
+                                reply_markup=reply_markup,
+                                parse_mode='HTML'
+                            )
+                            save_bot_message_id(user_id, sent_msg.message_id)
+                        logger.info(f"Изображение отправлено с альтернативного пути: {alt_path}")
+                        try:
+                            await context.bot.delete_message(chat_id=chat_id, message_id=edit_message_id)
+                        except Exception:
+                            pass
+                        return
+                    except Exception as e:
+                        logger.error(f"Ошибка при отправке с альтернативного пути {alt_path}: {e}")
+                        continue
+    
+    # Если нет фото или не удалось отправить фото, редактируем текст
+    # Если предыдущее сообщение было с фото, а текущий этап без фото, удаляем старое и отправляем новое
+    if edit_message_id:
+        if query:
+            # Если есть query, пытаемся отредактировать через query
+            try:
+                await query.edit_message_text(text, reply_markup=reply_markup, parse_mode='HTML')
+                save_bot_message_id(user_id, query.message.message_id)
+                return
+            except Exception as e:
+                # Если не удалось отредактировать (возможно, это было фото), удаляем и отправляем новое
+                try:
+                    await context.bot.delete_message(chat_id=chat_id, message_id=edit_message_id)
+                except Exception:
+                    pass
+        else:
+            # Если нет query, пытаемся отредактировать напрямую через bot API
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=edit_message_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                    parse_mode='HTML'
+                )
+                save_bot_message_id(user_id, edit_message_id)
+                return
+            except Exception:
+                # Если не удалось отредактировать (возможно, это было фото), удаляем и отправляем новое
+                try:
+                    await context.bot.delete_message(chat_id=chat_id, message_id=edit_message_id)
+                except Exception:
+                    pass
+        
+        # Отправляем новое текстовое сообщение (если редактирование не удалось)
+        sent_msg = await context.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode='HTML'
+        )
+        save_bot_message_id(user_id, sent_msg.message_id)
+    elif query:
+        # Если нет edit_message_id, но есть query, редактируем текущее сообщение
+        try:
+            await query.edit_message_text(text, reply_markup=reply_markup, parse_mode='HTML')
+            save_bot_message_id(user_id, query.message.message_id)
+        except Exception:
+            # Если не удалось отредактировать, отправляем новое
+            sent_msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode='HTML'
+            )
+            save_bot_message_id(user_id, sent_msg.message_id)
+    else:
+        # Если нет ни edit_message_id, ни query, отправляем новое сообщение
+        if update.message:
+            sent_msg = await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='HTML')
+        else:
+            sent_msg = await context.bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                parse_mode='HTML'
+            )
+        save_bot_message_id(user_id, sent_msg.message_id)
+
+
+# Обработка текстовых сообщений
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    username = update.effective_user.username
+    user_state = get_user_state(user_id)
+    
+    # Обработка кода доступа
+    if not user_state or user_state['state'] == 'waiting_code' or user_state['has_access'] == 0:
+        if update.message.text:
+            text = update.message.text.strip()
+            success, message = use_code(text, user_id)
+            
+            if success:
+                save_user_state(user_id, username, 'main_menu', 0, 1, 0)
+                last_message_id = user_state.get('last_bot_message_id') if user_state and isinstance(user_state, dict) else None
+                if last_message_id:
+                    try:
+                        keyboard = [
+                            [InlineKeyboardButton("📚 Информация о проекте", callback_data="lesson_1")],
+                            [InlineKeyboardButton("💰 Расчет дохода", callback_data="button_2")],
+                            [InlineKeyboardButton("📝 Регистрация", callback_data="button_3")]
+                        ]
+                        reply_markup = InlineKeyboardMarkup(keyboard)
+                        text_menu = "🏠 <b>Главное меню</b>\n\nВыберите раздел:"
+                        await context.bot.edit_message_text(
+                            chat_id=user_id,
+                            message_id=last_message_id,
+                            text=text_menu,
+                            reply_markup=reply_markup,
+                            parse_mode='HTML'
+                        )
+                        try:
+                            await update.message.delete()
+                        except Exception:
+                            pass
+                        return
+                    except Exception:
+                        pass
+                await show_main_menu(update, context)
+            else:
+                await update.message.reply_text(
+                    f"❌ {message}\n\nПопробуйте ввести код еще раз или обратитесь к администратору.",
+                    parse_mode='HTML'
+                )
+        return
+    
+    # Обработка регистрации - банковская информация
+    if user_state['state'] == 'registration_bank_info':
+        if update.message.text:
+            bank_info = update.message.text.strip()
+            update_registration_application(user_id, 'bank_info', bank_info)
+            # Получаем message_id для редактирования
+            edit_message_id = user_state.get('last_bot_message_id') if user_state else None
+            await handle_registration_stage(update, context, 'legal', edit_message_id)
+            try:
+                await update.message.delete()
+            except Exception:
+                pass
+        else:
+            await update.message.reply_text(
+                "❌ Пожалуйста, отправьте информацию о банковских картах текстом.",
+                parse_mode='HTML'
+            )
+        return
+    
+    # Обработка других состояний
+    if user_state['state'].startswith('registration_'):
+        await update.message.reply_text(
+            "❌ Пожалуйста, следуйте инструкциям и используйте кнопки для навигации.",
+            parse_mode='HTML'
+        )
+        return
+    
+    # Пользователь уже имеет доступ
+    await update.message.reply_text(
+        "Используйте кнопки меню для навигации.",
+        parse_mode='HTML'
+    )
+
+# Обработка загрузки документов и фото
+async def handle_photo_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Проверяем, что сообщение существует
+    if not update.message:
+        return
+    
+    user_id = update.effective_user.id
+    username = update.effective_user.username
+    user_state = get_user_state(user_id)
+    
+    # Обрабатываем только если пользователь в процессе регистрации
+    if not user_state or not user_state['state'].startswith('registration_'):
+        return
+    
+    state = user_state['state']
+    file_id = None
+    
+    # Получаем file_id в зависимости от типа контента
+    # Проверяем фото сначала (приоритет)
+    if update.message.photo:
+        # Берем фото наибольшего размера
+        file_id = update.message.photo[-1].file_id
+    # Если фото нет, проверяем документ
+    elif update.message.document:
+        file_id = update.message.document.file_id
+    elif update.message.location:
+        # Для локации отправляем сообщение, что нужно отправить скриншот
+        await update.message.reply_text(
+            "❌ Пожалуйста, отправьте скриншот вашего местоположения, а не саму локацию.",
+            parse_mode='HTML'
+        )
+        return
+    
+    if not file_id:
+        await update.message.reply_text(
+            "❌ Пожалуйста, отправьте фото или документ.",
+            parse_mode='HTML'
+        )
+        return
+    
+    # Сохраняем file_id в зависимости от этапа
+    field_map = {
+        'registration_id_front': 'id_front_file_id',
+        'registration_id_back': 'id_back_file_id',
+        'registration_address': 'address_document_file_id',
+        'registration_passport_photo': 'passport_photo_file_id',
+        'registration_location': 'location_photo_file_id'
+    }
+    
+    field = field_map.get(state)
+    if field:
+        update_registration_application(user_id, field, file_id)
+        
+        # Удаляем сообщение пользователя
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        
+        # Переход на следующий этап
+        stage_map = {
+            'registration_id_front': 'id_back',
+            'registration_id_back': 'address',
+            'registration_address': 'passport_photo',
+            'registration_passport_photo': 'location',
+            'registration_location': 'bank_info'
+        }
+        
+        next_stage = stage_map.get(state)
+        if next_stage:
+            # Получаем message_id для редактирования
+            edit_message_id = user_state.get('last_bot_message_id') if user_state else None
+            # Переходим на следующий этап, редактируя сообщение
+            await handle_registration_stage(update, context, next_stage, edit_message_id)
+        else:
+            # Если это последний этап с документом, переходим на bank_info
+            edit_message_id = user_state.get('last_bot_message_id') if user_state else None
+            await handle_registration_stage(update, context, 'bank_info', edit_message_id)
+    else:
+        await update.message.reply_text(
+            "❌ Неожиданная ошибка. Пожалуйста, попробуйте снова.",
+            parse_mode='HTML'
+        )
+
+# Обработка callback запросов
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    action = query.data
+    user_id = query.from_user.id
+    username = query.from_user.username
+    
+    if action == "main_menu":
+        # При переходе в главное меню из регистрации нужно удалить фото и отправить текст
+        user_state = get_user_state(user_id)
+        edit_message_id = None
+        if query:
+            edit_message_id = query.message.message_id
+        if not edit_message_id and user_state:
+            edit_message_id = user_state.get('last_bot_message_id')
+        
+        # Сохраняем состояние главного меню
+        save_user_state(user_id, username, 'main_menu', 0)
+        
+        keyboard = [
+            [InlineKeyboardButton("📚 Информация о проекте", callback_data="lesson_1")],
+            [InlineKeyboardButton("💰 Расчет дохода", callback_data="button_2")],
+            [InlineKeyboardButton("📝 Регистрация", callback_data="button_3")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        text_menu = "🏠 <b>Главное меню</b>\n\nВыберите раздел:"
+        
+        # Если есть старое сообщение, удаляем его (особенно если это фото)
+        if edit_message_id:
+            try:
+                # Пытаемся удалить старое сообщение
+                await context.bot.delete_message(chat_id=user_id, message_id=edit_message_id)
+            except Exception:
+                # Если не удалось удалить, продолжаем - отправим новое сообщение
+                pass
+        
+        # Отправляем новое текстовое сообщение с главным меню
+        try:
+            sent_msg = await context.bot.send_message(
+                chat_id=user_id,
+                text=text_menu,
+                reply_markup=reply_markup,
+                parse_mode='HTML'
+            )
+            save_bot_message_id(user_id, sent_msg.message_id)
+        except Exception:
+            # Если не удалось отправить, используем стандартный метод
+            await show_main_menu(update, context)
+    elif action.startswith("lesson"):
+        await handle_lesson_1(update, context)
+    elif action.startswith("calc_intro"):
+        await handle_calc_intro(update, context)
+    elif action == "calc_ready_yes":
+        # Пользователь готов - переходим на 3-ю кнопку (регистрация)
+        save_user_state(user_id, None, 'registration')
+        await handle_button_3(update, context)
+    elif action == "calc_ready_no":
+        # Пользователь отказался - удаляем доступ
+        revoke_user_access(user_id)
+        await query.edit_message_text(
+            "❌ Доступ закрыт. Для повторного входа обратитесь к администратору за новым кодом.",
+            parse_mode='HTML'
+        )
+    elif action == "button_2":
+        await handle_button_2(update, context)
+    elif action == "button_3":
+        await handle_button_3(update, context)
+    elif action == "reg_start":
+        # Начало регистрации - переход на первый этап
+        try:
+            # Получаем message_id для редактирования
+            user_state = get_user_state(user_id)
+            if query and query.message:
+                edit_message_id = query.message.message_id
+            elif user_state and user_state.get('last_bot_message_id'):
+                edit_message_id = user_state.get('last_bot_message_id')
+            else:
+                edit_message_id = None
+            
+            # Сохраняем состояние регистрации
+            save_user_state(user_id, username, 'registration_id_front', 0)
+            
+            # Переходим на первый этап регистрации
+            await handle_registration_stage(update, context, 'id_front', edit_message_id)
+        except Exception as e:
+            # Обработка ошибок при начале регистрации
+            await query.answer(f"❌ Ошибка при начале регистрации: {str(e)}", show_alert=True)
+    elif action == "reg_accept":
+        # Пользователь принимает условия - завершаем регистрацию
+        await complete_registration_process(update, context, user_id, username)
+    elif action == "reg_decline":
+        # Пользователь отказывается - блокируем и удаляем данные
+        delete_user_registration_data(user_id)
+        revoke_user_access(user_id)
+        await query.edit_message_text(
+            "❌ Регистрация отменена. Доступ закрыт. Для повторного входа обратитесь к администратору за новым кодом.",
+            parse_mode='HTML'
+        )
+    elif action == "reg_back":
+        # Назад в процессе регистрации
+        await handle_registration_back(update, context, user_id, username)
+
+# Обработка возврата назад в регистрации
+async def handle_registration_back(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id, username):
+    """Обработка кнопки Назад в процессе регистрации"""
+    query = update.callback_query
+    user_state = get_user_state(user_id)
+    state = user_state['state'] if user_state else ''
+    
+    # Определяем предыдущий этап
+    back_map = {
+        'registration_id_back': 'id_front',
+        'registration_address': 'id_back',
+        'registration_passport_photo': 'address',
+        'registration_location': 'passport_photo',
+        'registration_bank_info': 'location',
+        'registration_legal': 'bank_info'
+    }
+    
+    prev_stage = back_map.get(state)
+    if prev_stage:
+        # Получаем message_id для редактирования - приоритет у текущего сообщения
+        edit_message_id = None
+        if query:
+            edit_message_id = query.message.message_id
+        if not edit_message_id and user_state:
+            edit_message_id = user_state.get('last_bot_message_id')
+        
+        # Обновляем состояние на предыдущий этап
+        stage_states = {
+            'id_front': 'registration_id_front',
+            'id_back': 'registration_id_back',
+            'address': 'registration_address',
+            'passport_photo': 'registration_passport_photo',
+            'location': 'registration_location',
+            'bank_info': 'registration_bank_info',
+            'legal': 'registration_legal'
+        }
+        prev_state = stage_states.get(prev_stage, 'registration')
+        save_user_state(user_id, username, prev_state, 0)
+        
+        # Сохраняем message_id для дальнейшего редактирования
+        if edit_message_id:
+            save_bot_message_id(user_id, edit_message_id)
+        
+        await handle_registration_stage(update, context, prev_stage, edit_message_id)
+    else:
+        # Если не можем вернуться назад, показываем приветствие
+        # Проверяем, является ли текущее сообщение фото (для этапа id_front)
+        edit_message_id = None
+        if query:
+            edit_message_id = query.message.message_id
+        
+        # Если это первый этап регистрации (id_front), удаляем фото и показываем приветствие
+        if state == 'registration_id_front' and edit_message_id:
+            # Удаляем сообщение с фото
+            try:
+                await context.bot.delete_message(chat_id=user_id, message_id=edit_message_id)
+            except Exception:
+                pass
+            # Показываем приветствие (новое сообщение)
+            await handle_button_3(update, context)
+        else:
+            # Если это не фото-этап, просто показываем приветствие
+            if not edit_message_id and user_state:
+                edit_message_id = user_state.get('last_bot_message_id')
+            await handle_button_3(update, context)
+
+# Завершение процесса регистрации
+async def complete_registration_process(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id, username):
+    """Завершение регистрации и отправка данных администратору"""
+    query = update.callback_query
+    
+    # Получаем заявку
+    application = get_registration_application(user_id)
+    if not application:
+        await query.edit_message_text(
+            "❌ Ошибка: заявка не найдена. Пожалуйста, начните регистрацию заново.",
+            parse_mode='HTML'
+        )
+        return
+    
+    # Проверяем, что все поля заполнены
+    if not all([application[3], application[4], application[5], application[6], application[7], application[8]]):
+        await query.edit_message_text(
+            "❌ Не все документы загружены. Пожалуйста, завершите загрузку всех документов.",
+            parse_mode='HTML'
+        )
+        return
+    
+    # Завершаем регистрацию
+    complete_registration(user_id)
+    save_user_state(user_id, username, 'main_menu', 0)
+    
+    # Отправляем сообщение пользователю
+    success_text = """✅ <b>Ваши документы успешно отправлены.</b>
+
+Они переданы администратору и находятся на стадии проверки.
+
+Пожалуйста, ожидайте — администратор свяжется с вами после завершения проверки."""
+    
+    keyboard = [
+        [InlineKeyboardButton("🏠 На главную", callback_data="main_menu")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await query.edit_message_text(success_text, reply_markup=reply_markup, parse_mode='HTML')
+    
+    # Данные сохранены в базе, администратор может просмотреть их через админ-панель
+
+# Команда для администратора - генерация кода
+async def generate_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    username = update.effective_user.username
+    
+    if not is_admin(username):
+        await update.message.reply_text("❌ У вас нет прав администратора.")
+        return
+    
+    code = generate_unique_code()
+    admin_link = f"https://t.me/{ADMIN_USERNAME}"
+    
+    message_text = f"""✅ <b>Новый код доступа сгенерирован!</b>
+
+🔑 <b>Код:</b> <code>{code}</code>
+
+📎 <b>Ссылка для отправки пользователю:</b>
+<code>{code}</code>
+
+👤 <b>Администратор:</b> <a href="{admin_link}">@{ADMIN_USERNAME}</a>
+
+Код можно использовать только один раз."""
+    
+    keyboard = [
+        [InlineKeyboardButton("🔄 Сгенерировать еще один код", callback_data="admin_generate_code")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    await update.message.reply_text(message_text, reply_markup=reply_markup, parse_mode='HTML')
+
+# Получение статистики
+def get_admin_stats():
+    conn = sqlite3.connect('bot_database.db')
+    cursor = conn.cursor()
+    
+    # Общее количество кодов
+    cursor.execute('SELECT COUNT(*) FROM access_codes')
+    total_codes = cursor.fetchone()[0]
+    
+    # Использованные коды
+    cursor.execute('SELECT COUNT(*) FROM access_codes WHERE is_used = 1')
+    used_codes = cursor.fetchone()[0]
+    
+    # Неиспользованные коды
+    unused_codes = total_codes - used_codes
+    
+    # Общее количество пользователей
+    cursor.execute('SELECT COUNT(*) FROM users')
+    total_users = cursor.fetchone()[0]
+    
+    # Пользователи с доступом
+    cursor.execute('SELECT COUNT(*) FROM users WHERE has_access = 1')
+    active_users = cursor.fetchone()[0]
+    
+    conn.close()
+    
+    return {
+        'total_codes': total_codes,
+        'used_codes': used_codes,
+        'unused_codes': unused_codes,
+        'total_users': total_users,
+        'active_users': active_users
+    }
+
+# Обработка генерации кода через кнопку
+async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    username = query.from_user.username
+    
+    if not is_admin(username):
+        await query.answer("❌ У вас нет прав администратора.", show_alert=True)
+        return
+    
+    if query.data == "admin_generate_code":
+        code = generate_unique_code()
+        admin_link = f"https://t.me/{ADMIN_USERNAME}"
+        
+        message_text = f"""✅ <b>Новый код доступа сгенерирован!</b>
+
+🔑 <b>Код:</b> <code>{code}</code>
+
+📎 <b>Ссылка для отправки пользователю:</b>
+<code>{code}</code>
+
+👤 <b>Администратор:</b> <a href="{admin_link}">@{ADMIN_USERNAME}</a>
+
+Код можно использовать только один раз."""
+        
+        keyboard = [
+            [InlineKeyboardButton("🔄 Сгенерировать еще один код", callback_data="admin_generate_code")],
+            [InlineKeyboardButton("🏠 Назад в меню", callback_data="admin_menu")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        
+        await query.edit_message_text(message_text, reply_markup=reply_markup, parse_mode='HTML')
+    
+    elif query.data == "admin_stats":
+        stats = get_admin_stats()
+        message_text = f"""📊 <b>Статистика бота</b>
+
+🔑 <b>Коды доступа:</b>
+• Всего сгенерировано: {stats['total_codes']}
+• Использовано: {stats['used_codes']}
+• Неиспользовано: {stats['unused_codes']}
+
+👥 <b>Пользователи:</b>
+• Всего зарегистрировано: {stats['total_users']}
+• С активным доступом: {stats['active_users']}"""
+        
+        keyboard = [
+            [InlineKeyboardButton("🏠 Назад в меню", callback_data="admin_menu")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        
+        await query.edit_message_text(message_text, reply_markup=reply_markup, parse_mode='HTML')
+    
+    elif query.data == "admin_users":
+        conn = sqlite3.connect('bot_database.db')
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT user_id, username, has_access, lesson_completed, last_activity 
+            FROM users 
+            ORDER BY last_activity DESC 
+            LIMIT 10
+        ''')
+        users = cursor.fetchall()
+        conn.close()
+        
+        if users:
+            users_text = "👥 <b>Последние 10 пользователей:</b>\n\n"
+            for user in users:
+                user_id, username, has_access, lesson_completed, last_activity = user
+                status = "✅ Активен" if has_access else "❌ Нет доступа"
+                username_display = f"@{username}" if username else f"ID: {user_id}"
+                users_text += f"• {username_display} - {status}\n"
+        else:
+            users_text = "👥 <b>Пользователи</b>\n\nПользователей пока нет."
+        
+        keyboard = [
+            [InlineKeyboardButton("🏠 Назад в меню", callback_data="admin_menu")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        
+        await query.edit_message_text(users_text, reply_markup=reply_markup, parse_mode='HTML')
+    
+    elif query.data == "admin_registrations":
+        # Показываем первую заявку с пагинацией (индекс 0)
+        applications = get_all_registration_applications()
+        
+        if applications:
+            # Показываем первую заявку (индекс 0)
+            await view_registration_application_by_index(update, context, 0, show_documents=True)
+        else:
+            applications_text = "📁 <b>Заявки на регистрацию</b>\n\nЗаявок пока нет."
+            keyboard = [
+                [InlineKeyboardButton("🏠 Назад в меню", callback_data="admin_menu")]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await query.edit_message_text(applications_text, reply_markup=reply_markup, parse_mode='HTML')
+    
+    elif query.data.startswith("reg_view_"):
+        application_id = int(query.data.split("_")[-1])
+        # Находим индекс заявки по ID
+        applications = get_all_registration_applications()
+        index = None
+        for i, app in enumerate(applications):
+            if app[0] == application_id:
+                index = i
+                break
+        if index is not None:
+            await view_registration_application_by_index(update, context, index, show_documents=True)
+        else:
+            await query.answer("❌ Заявка не найдена.", show_alert=True)
+    
+    elif query.data.startswith("reg_nav_"):
+        # Формат: reg_nav_{index}
+        # При навигации между заявками показываем каждую заявку как единое окошко
+        # с информацией и документами
+        try:
+            # Парсим индекс из callback_data (формат: reg_nav_0, reg_nav_1 и т.д.)
+            index_str = query.data.replace("reg_nav_", "")
+            index = int(index_str)
+            
+            # Показываем заявку по индексу
+            await view_registration_application_by_index(update, context, index, show_documents=True)
+        except (ValueError, TypeError) as e:
+            await query.answer(f"❌ Ошибка при парсинге индекса: {str(e)}", show_alert=True)
+        except Exception as e:
+            await query.answer(f"❌ Ошибка при навигации: {str(e)}", show_alert=True)
+    
+    elif query.data.startswith("reg_delete_"):
+        # Формат: reg_delete_{index}
+        try:
+            # Парсим индекс из callback_data (формат: reg_delete_0, reg_delete_1 и т.д.)
+            index_str = query.data.replace("reg_delete_", "")
+            index = int(index_str)
+            
+            applications = get_all_registration_applications()
+            if 0 <= index < len(applications):
+                application_id = applications[index][0]
+                await delete_registration_from_admin(update, context, application_id, index)
+            else:
+                await query.answer("❌ Заявка не найдена.", show_alert=True)
+        except (ValueError, TypeError) as e:
+            await query.answer(f"❌ Ошибка при парсинге индекса: {str(e)}", show_alert=True)
+        except Exception as e:
+            await query.answer(f"❌ Ошибка при удалении: {str(e)}", show_alert=True)
+    
+    elif query.data == "admin_menu":
+        await show_admin_menu(update, context)
+
+# Просмотр заявки на регистрацию администратором по индексу
+async def view_registration_application_by_index(update: Update, context: ContextTypes.DEFAULT_TYPE, index, show_documents=False):
+    """Просмотр заявки на регистрацию администратором по индексу в списке"""
+    query = update.callback_query
+    
+    # Получаем chat_id
+    if query:
+        chat_id = query.message.chat_id
+    else:
+        chat_id = update.effective_chat.id if update.effective_chat else update.message.chat_id
+    
+    # Удаляем документы предыдущей заявки перед показом новой
+    await cleanup_registration_documents(context, chat_id)
+    
+    # Получаем все заявки
+    applications = get_all_registration_applications()
+    
+    # Проверяем валидность индекса
+    if not applications or index < 0 or index >= len(applications):
+        if query:
+            await query.answer("❌ Заявка не найдена.", show_alert=True)
+        return
+    
+    # Получаем заявку по индексу
+    application_id = applications[index][0]
+    application = get_registration_application_by_id(application_id)
+    
+    if not application:
+        if query:
+            await query.answer("❌ Заявка не найдена.", show_alert=True)
+        return
+    
+    application_id, user_id, username, id_front, id_back, address_doc, passport_photo, location_photo, bank_info, status, created_at = application
+    total_count = len(applications)
+    current_index = index
+    
+    # Формируем текст с информацией о заявке
+    info_text = f"""📄 <b>Заявка на регистрацию #{application_id}</b>
+
+👤 <b>Пользователь:</b> @{username if username else 'без username'}
+🆔 <b>Telegram ID:</b> <code>{user_id}</code>
+📅 <b>Дата подачи:</b> {created_at}
+📊 <b>Статус:</b> {status}
+
+💳 <b>Банковская информация:</b>
+{bank_info if bank_info else 'Не указано'}
+
+<b>Документы:</b>
+✅ Лицевая сторона ID: {'Загружена' if id_front else 'Не загружена'}
+✅ Обратная сторона ID: {'Загружена' if id_back else 'Не загружена'}
+✅ Документ с адресом: {'Загружен' if address_doc else 'Не загружен'}
+✅ Фото с паспортом: {'Загружено' if passport_photo else 'Не загружено'}
+✅ Скриншот локации: {'Загружен' if location_photo else 'Не загружен'}
+
+📊 <b>Заявка {current_index + 1} из {total_count}</b>"""
+    
+    # Формируем клавиатуру с навигацией
+    keyboard = []
+    
+    # Кнопки навигации (Вперед/Назад)
+    nav_buttons = []
+    if current_index > 0:
+        # Кнопка "Назад" с индексом предыдущей заявки
+        nav_buttons.append(InlineKeyboardButton("◀️ Назад", callback_data=f"reg_nav_{current_index - 1}"))
+    
+    if current_index < total_count - 1:
+        # Кнопка "Вперед" с индексом следующей заявки
+        nav_buttons.append(InlineKeyboardButton("Вперед ▶️", callback_data=f"reg_nav_{current_index + 1}"))
+    
+    if nav_buttons:
+        keyboard.append(nav_buttons)
+    
+    # Кнопка удаления (с индексом для правильного обновления после удаления)
+    keyboard.append([InlineKeyboardButton("🗑️ Удалить запись", callback_data=f"reg_delete_{current_index}")])
+    
+    # Кнопка возврата в меню
+    keyboard.append([InlineKeyboardButton("🏠 Назад в меню", callback_data="admin_menu")])
+    
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    
+    # Обновляем сообщение с информацией о заявке
+    if query:
+        try:
+            # Обновляем текстовое сообщение с информацией о заявке
+            await query.edit_message_text(info_text, reply_markup=reply_markup, parse_mode='HTML')
+        except Exception as e:
+            # Если не удалось отредактировать (например, текст не изменился),
+            # пробуем обновить только клавиатуру
+            try:
+                await query.edit_message_reply_markup(reply_markup=reply_markup)
+            except Exception as e2:
+                # Если и это не получилось, отправляем новое сообщение
+                try:
+                    await context.bot.send_message(
+                        chat_id=chat_id, 
+                        text=info_text, 
+                        reply_markup=reply_markup, 
+                        parse_mode='HTML'
+                    )
+                except Exception as e3:
+                    # Если и отправка не удалась, отправляем ответ об ошибке
+                    await query.answer(f"❌ Ошибка при обновлении: {str(e3)}", show_alert=True)
+    else:
+        # Если нет query, отправляем новое сообщение (для первого показа)
+        await context.bot.send_message(chat_id=chat_id, text=info_text, reply_markup=reply_markup, parse_mode='HTML')
+    
+    # Отправляем документы администратору (полное окошко заявки)
+    # Документы отправляются только если show_documents=True
+    if show_documents:
+        # Инициализируем список для сохранения message_id документов
+        doc_message_ids = []
+        
+        # Функция для универсальной отправки файла (пробует оба варианта)
+        async def send_file_safe(file_id, caption):
+            """Универсальная функция отправки файла - пробует как фото, потом как документ"""
+            message_id = None
+            # Сначала пробуем отправить как фото
+            try:
+                sent_message = await context.bot.send_photo(chat_id=chat_id, photo=file_id, caption=caption)
+                message_id = sent_message.message_id
+                return message_id
+            except Exception:
+                pass
+            
+            # Если не получилось как фото, пробуем как документ
+            try:
+                sent_message = await context.bot.send_document(chat_id=chat_id, document=file_id, caption=caption)
+                message_id = sent_message.message_id
+                return message_id
+            except Exception as e:
+                # Если оба варианта не сработали, отправляем сообщение об ошибке
+                try:
+                    sent_message = await context.bot.send_message(
+                        chat_id=chat_id, 
+                        text=f"❌ Не удалось отправить файл: {caption}\nОшибка: {str(e)}"
+                    )
+                    message_id = sent_message.message_id
+                except Exception:
+                    pass
+                return message_id
+        
+        try:
+            # Отправляем все документы заявки как единое окошко
+            # Сохраняем message_id каждого отправленного документа
+            if id_front:
+                msg_id = await send_file_safe(id_front, f"📸 Лицевая сторона ID-карты\nЗаявка #{application_id} | {current_index + 1}/{total_count}")
+                if msg_id:
+                    doc_message_ids.append(msg_id)
+            
+            if id_back:
+                msg_id = await send_file_safe(id_back, f"📸 Обратная сторона ID-карты\nЗаявка #{application_id} | {current_index + 1}/{total_count}")
+                if msg_id:
+                    doc_message_ids.append(msg_id)
+            
+            if address_doc:
+                msg_id = await send_file_safe(address_doc, f"📄 Документ с адресом прописки\nЗаявка #{application_id} | {current_index + 1}/{total_count}")
+                if msg_id:
+                    doc_message_ids.append(msg_id)
+            
+            if passport_photo:
+                msg_id = await send_file_safe(passport_photo, f"📷 Фото с паспортом в руках\nЗаявка #{application_id} | {current_index + 1}/{total_count}")
+                if msg_id:
+                    doc_message_ids.append(msg_id)
+            
+            if location_photo:
+                msg_id = await send_file_safe(location_photo, f"📍 Скриншот местоположения\nЗаявка #{application_id} | {current_index + 1}/{total_count}")
+                if msg_id:
+                    doc_message_ids.append(msg_id)
+            
+            # Сохраняем message_id всех отправленных документов в контексте
+            # для последующего удаления при переключении на другую заявку
+            context.user_data['registration_doc_messages'] = doc_message_ids
+            
+        except Exception as e:
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ Ошибка при отправке документов: {str(e)}")
+
+# Просмотр заявки на регистрацию администратором (старая функция для совместимости)
+async def view_registration_application(update: Update, context: ContextTypes.DEFAULT_TYPE, application_id, show_documents=False):
+    """Просмотр заявки на регистрацию администратором по ID (для совместимости)"""
+    # Находим индекс заявки по ID
+    applications = get_all_registration_applications()
+    index = None
+    for i, app in enumerate(applications):
+        if app[0] == application_id:
+            index = i
+            break
+    
+    if index is not None:
+        await view_registration_application_by_index(update, context, index, show_documents)
+    else:
+        query = update.callback_query
+        if query:
+            await query.answer("❌ Заявка не найдена.", show_alert=True)
+
+# Удаление заявки на регистрацию администратором
+async def delete_registration_from_admin(update: Update, context: ContextTypes.DEFAULT_TYPE, application_id, current_index=None):
+    """Удаление заявки на регистрацию администратором"""
+    query = update.callback_query
+    
+    # Получаем заявку для получения user_id
+    application = get_registration_application_by_id(application_id)
+    if not application:
+        await query.answer("❌ Заявка не найдена.", show_alert=True)
+        return
+    
+    # Удаляем заявку
+    delete_registration_application(application_id)
+    
+    # Показываем подтверждение
+    await query.answer("🗑️ Запись успешно удалена.", show_alert=True)
+    
+    # Получаем обновленный список заявок
+    applications = get_all_registration_applications()
+    
+    if applications:
+        # Определяем, какую заявку показать после удаления
+        if current_index is not None:
+            # Если был указан индекс, пытаемся показать заявку на том же индексе
+            # (или предыдущую, если удалили последнюю)
+            new_index = min(current_index, len(applications) - 1)
+            if new_index >= 0:
+                await view_registration_application_by_index(update, context, new_index, show_documents=True)
+            else:
+                # Если индекс стал отрицательным, показываем первую заявку
+                await view_registration_application_by_index(update, context, 0, show_documents=True)
+        else:
+            # Если индекс не указан, показываем первую заявку
+            await view_registration_application_by_index(update, context, 0, show_documents=True)
+    else:
+        # Если заявок больше нет, показываем сообщение
+        applications_text = "📁 <b>Заявки на регистрацию</b>\n\nЗаявок пока нет."
+        keyboard = [
+            [InlineKeyboardButton("🏠 Назад в меню", callback_data="admin_menu")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(applications_text, reply_markup=reply_markup, parse_mode='HTML')
+
+# Главная функция
+def main():
+    # Инициализация базы данных
+    init_db()
+    
+    # Создание приложения
+    application = Application.builder().token(BOT_TOKEN).build()
+    
+    # Регистрация обработчиков
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("generate_code", generate_code))
+    
+    # Обработчик для текстовых сообщений
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    
+    # Обработчик для фото и документов
+    # Используем отдельные обработчики для фото и документов
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo_document))
+    
+    # Обработчик для документов
+    # В python-telegram-bot 20.7 используем filters.Document.ALL для всех документов
+    application.add_handler(MessageHandler(filters.Document.ALL, handle_photo_document))
+    
+    # Обработчик для админ-панели и админских операций с заявками
+    # Паттерн: admin_* и админские reg_* (reg_nav_, reg_delete_, reg_view_)
+    # НЕ перехватывает пользовательские reg_* (reg_start, reg_accept, reg_decline, reg_back)
+    application.add_handler(CallbackQueryHandler(handle_admin_callback, pattern="^(admin_|reg_nav_|reg_delete_|reg_view_)"))
+    # Общий обработчик callback (обрабатывает все остальные, включая пользовательские reg_*)
+    application.add_handler(CallbackQueryHandler(handle_callback))
+    
+    # Запуск бота
+    logger.info("Бот запускается...")
+    try:
+        application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    except Exception as e:
+        logger.error(f"Ошибка при запуске бота: {e}")
+        raise
+
+if __name__ == '__main__':
+    main()
+
